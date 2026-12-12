@@ -139,7 +139,7 @@ socks5://user:pass@host:port
 
 ```yaml
 solver:
-  url: https://solver.yuurisan.my.id
+  url: https://solver.wtaniago.cv
 ```
 
 ---
