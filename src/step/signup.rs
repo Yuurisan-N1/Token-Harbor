@@ -2,8 +2,11 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 
 use crate::net::client::{Reply, Site};
-use crate::support::consts::app::{EMAIL_RANDOM_LEN, PASSWORD_MIN_LEN};
-use crate::support::consts::net::{PRECHECK_PATH, ROUTER_TREE, SIGNUP_PAGE};
+use crate::support::consts::app::{EMAIL_PREFIX, EMAIL_RANDOM_LEN, PASSWORD_MIN_LEN};
+use crate::support::consts::net::{
+    ACTION_ARGS_FIELD, ACTION_ID_FIELD, ACTION_KEY_FIELD, ACTION_REF, ACTION_ROOT_FIELD,
+    ACTION_ROOT_VALUE, BASE_URL, PRECHECK_PATH, ROUTER_TREE, SIGNUP_PAGE,
+};
 use crate::support::device::Device;
 use crate::support::error::{refusal, AppError, AppResult};
 use crate::wire::form::Form;
@@ -16,7 +19,6 @@ pub struct Identity {
 }
 
 pub struct Envelope {
-    pub action_ref: String,
     pub action_id: String,
     pub action_args: String,
     pub action_key: String,
@@ -46,62 +48,110 @@ fn unescape(text: &str) -> String {
         .replace("&gt;", ">")
 }
 
+fn action_id(raw: &str) -> Option<String> {
+    let marker = "\"id\":\"";
+    let start = raw.find(marker)? + marker.len();
+    let rest = &raw[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
 pub fn envelope(page: &str) -> AppResult<Envelope> {
-    let action_id = pull(page, "$ACTION_1:0")
+    let raw = pull(page, ACTION_ID_FIELD)
         .ok_or_else(|| AppError::api("the signup page carried no action id"))?;
-    let action_key = pull(page, "$ACTION_KEY")
+    let action_key = pull(page, ACTION_KEY_FIELD)
         .ok_or_else(|| AppError::api("the signup page carried no action key"))?;
-    let action_args = pull(page, "$ACTION_1:1").unwrap_or_else(|| "[\"$undefined\"]".to_string());
+    let action_id = action_id(&raw).unwrap_or_else(|| raw.clone());
+    let action_args = pull(page, ACTION_ARGS_FIELD).unwrap_or_else(|| "[\"$undefined\"]".to_string());
     Ok(Envelope {
-        action_ref: String::new(),
         action_id,
         action_args,
         action_key,
     })
 }
 
+pub async fn precheck(site: &Site, fingerprint: &str) -> AppResult<String> {
+    let path = format!("{}?fp={}", PRECHECK_PATH, fingerprint);
+    let reply = site
+        .get_with(&path, &[("accept", "*/*".to_string())])
+        .await?;
+    if reply.challenged() {
+        return Err(AppError::network(
+            "the signup page kept the human check closed",
+        ));
+    }
+    if !reply.is_success() {
+        return Err(AppError::api(format!(
+            "the signup precheck was refused with HTTP {}",
+            reply.status
+        )));
+    }
+    let value: serde_json::Value = serde_json::from_str(&reply.text)
+        .map_err(|_| AppError::api("the signup precheck was not readable"))?;
+    if value.get("needCaptcha").and_then(|row| row.as_bool()) == Some(true) {
+        return Err(AppError::api("the server asked for a human check"));
+    }
+    Ok(value
+        .get("token")
+        .and_then(|row| row.as_str())
+        .unwrap_or_default()
+        .to_string())
+}
+
 pub async fn submit(
     site: &Site,
-    token: &str,
     email: &str,
     timezone: &str,
     identity: &Identity,
 ) -> AppResult<()> {
-    if token.chars().count() < PASSWORD_MIN_LEN {
-        return Err(AppError::network("the solver returned a short token"));
+    if identity.password.chars().count() < PASSWORD_MIN_LEN {
+        return Err(AppError::config("the generated password is too short"));
     }
 
-    let page = site.get_with(SIGNUP_PAGE, &[("accept", "text/html".to_string())]).await?;
+    let page = site
+        .get_with(SIGNUP_PAGE, &[("accept", "text/html".to_string())])
+        .await?;
+    if page.challenged() {
+        return Err(AppError::network(
+            "the signup page kept the human check closed",
+        ));
+    }
     if !page.is_success() {
-        return Err(AppError::api("the signup page did not load"));
+        return Err(AppError::api(format!(
+            "the signup page answered HTTP {}",
+            page.status
+        )));
     }
     let envelope = envelope(&page.text)?;
-
-    let probe = format!("{}?fp={}", PRECHECK_PATH, identity.fingerprint);
-    let _ = site.get_with(&probe, &[("accept", "*/*".to_string())]).await;
+    let precheck = precheck(site, &identity.fingerprint).await?;
 
     let mut form = Form::new();
-    form.field("$ACTION_REF_1", &envelope.action_ref)
-        .field("$ACTION_1:0", &envelope.action_id)
-        .field("$ACTION_1:1", &envelope.action_args)
-        .field("$ACTION_KEY", &envelope.action_key)
-        .field("device_fingerprint", &identity.fingerprint)
-        .field("timezone", timezone)
-        .field("age_confirmed", "1")
-        .field("next", "")
-        .field("cf-turnstile-response", token)
-        .field("email", email)
-        .field("password", &identity.password)
-        .field("invite_code", "");
+    form.field(ACTION_REF, "")
+        .field(
+            &format!("_1_{}", ACTION_ID_FIELD),
+            &raw_action(&page.text),
+        )
+        .field(
+            &format!("_1_{}", ACTION_ARGS_FIELD),
+            &envelope.action_args,
+        )
+        .field(&format!("_1_{}", ACTION_KEY_FIELD), &envelope.action_key)
+        .field("_1_device_fingerprint", &identity.fingerprint)
+        .field("_1_timezone", timezone)
+        .field("_1_age_confirmed", "1")
+        .field("_1_next", "")
+        .field("_1_email", email)
+        .field("_1_password", &identity.password)
+        .field("_1_invite_code", "")
+        .field("_1_precheck_token", &precheck)
+        .field(ACTION_ROOT_FIELD, ACTION_ROOT_VALUE);
     let (content_type, body) = form.finish();
 
     let extra: Vec<(&str, String)> = vec![
+        ("next-action", envelope.action_id.clone()),
         ("next-router-state-tree", ROUTER_TREE.to_string()),
-        ("origin", crate::support::consts::net::BASE_URL.to_string()),
-        (
-            "referer",
-            format!("{}{}", crate::support::consts::net::BASE_URL, SIGNUP_PAGE),
-        ),
+        ("origin", BASE_URL.to_string()),
+        ("referer", format!("{}{}", BASE_URL, SIGNUP_PAGE)),
         ("user-agent", identity.device.agent.clone()),
     ];
 
@@ -111,7 +161,23 @@ pub async fn submit(
     judge(&reply)
 }
 
+fn raw_action(page: &str) -> String {
+    pull(page, ACTION_ID_FIELD).unwrap_or_default()
+}
+
+pub async fn wait_for_cookie(site: &Site) -> AppResult<()> {
+    if site.has_auth_cookie() {
+        return Ok(());
+    }
+    Err(AppError::api(
+        "the server did not hand over a session cookie",
+    ))
+}
+
 fn judge(reply: &Reply) -> AppResult<()> {
+    if reply.challenged() {
+        return Err(AppError::network("the human check closed the signup"));
+    }
     if reply.status == 400 {
         return Err(AppError::api("the server action envelope was refused"));
     }
@@ -151,7 +217,7 @@ pub fn uuid() -> String {
 pub fn fresh_email(domain: &str) -> String {
     format!(
         "{}{}@{}",
-        crate::support::consts::app::EMAIL_PREFIX,
+        EMAIL_PREFIX,
         hex(EMAIL_RANDOM_LEN / 2),
         domain
     )
@@ -174,7 +240,7 @@ mod tests {
     fn the_envelope_is_pulled_from_the_hidden_inputs() {
         let page = "<input type=\"hidden\" name=\"$ACTION_1:0\" value=\"{&quot;id&quot;:&quot;abc&quot;,&quot;bound&quot;:&quot;$@1&quot;}\"/><input type=\"hidden\" name=\"$ACTION_1:1\" value=\"[&quot;$undefined&quot;]\"/><input type=\"hidden\" name=\"$ACTION_KEY\" value=\"k123\"/>";
         let found = envelope(page).unwrap();
-        assert_eq!(found.action_id, "{\"id\":\"abc\",\"bound\":\"$@1\"}");
+        assert_eq!(found.action_id, "abc");
         assert_eq!(found.action_args, "[\"$undefined\"]");
         assert_eq!(found.action_key, "k123");
     }
