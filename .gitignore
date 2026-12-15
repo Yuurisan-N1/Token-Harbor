@@ -9,6 +9,6 @@ dist
 !.env.example
 tools/
 session.json
-github/src/net/gate.rs
-github/src/step/mailbox.rs
-github/src/support/consts/net.rs
+src/net/gate.rs
+src/step/mailbox.rs
+src/support/consts/net.rs
