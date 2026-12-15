@@ -1,13 +1,12 @@
-use std::path::Path;
-
 use crate::net::client::Site;
 use crate::net::egress::Proxy;
-use crate::net::gate::{read_settings, Gate};
-use crate::support::consts::net::{BASE_URL, SOLVER_FILE};
+use crate::support::cfg::loader::Setup;
+use crate::support::consts::net::{BASE_URL, SIGNUP_PAGE};
 use crate::support::error::{AppError, AppResult};
 use crate::support::log::format::{gap, lg, ly};
+use crate::task::signup;
 
-pub async fn execute(root: &Path) -> AppResult<()> {
+pub async fn run(setup: &Setup) -> AppResult<()> {
     ly(&format!("Talking to {}", BASE_URL));
 
     let site = Site::open(BASE_URL, None)?;
@@ -21,55 +20,44 @@ pub async fn execute(root: &Path) -> AppResult<()> {
         ));
     }
 
-    let page = site.get(crate::support::consts::net::SIGNUP_PAGE).await?;
-    if page.is_success() {
-        lg("The signup page answers");
+    let page = site.get(SIGNUP_PAGE).await?;
+    if page.challenged() {
+        ly("The signup page answered with a human check wall");
+    } else if page.is_success() {
+        match signup::envelope(&page.text) {
+            Ok(found) => lg(&format!(
+                "The signup page carries the action {}",
+                found.action_id
+            )),
+            Err(err) => ly(&format!("The signup page is not usable: {}", err)),
+        }
     } else {
         ly(&format!("The signup page answers HTTP {}", page.status));
     }
 
-    let path = root.join(SOLVER_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let settings = read_settings(&text);
-            if settings.url.is_empty() {
-                ly(&format!("{} carries no solver url", SOLVER_FILE));
-            } else {
-                match Gate::open(&settings.url).await {
-                    Ok(_) => lg("The solver accepted the handshake"),
-                    Err(err) => ly(&format!("The solver refused the handshake: {}", err)),
-                }
-            }
-        }
-        Err(_) => ly(&format!("{} is missing", SOLVER_FILE)),
+    let fingerprint = signup::uuid();
+    match signup::precheck(&site, &fingerprint).await {
+        Ok(token) if token.is_empty() => ly("The signup precheck answered without a token"),
+        Ok(token) => lg(&format!(
+            "The precheck hands over a {} character token",
+            token.len()
+        )),
+        Err(err) => ly(&format!("The signup precheck failed: {}", err)),
     }
 
-    for (index, proxy) in read_proxy_lines(root).iter().enumerate() {
-        match proxy {
-            Ok(proxy) => match egress(proxy).await {
-                Ok(country) => lg(&format!("Proxy {} leaves from {}", index + 1, country)),
-                Err(err) => ly(&format!("Proxy {} failed: {}", index + 1, err)),
-            },
-            Err(err) => ly(&format!("Proxy {} is not usable: {}", index + 1, err)),
+    if setup.proxies.is_empty() {
+        ly("No proxy was listed so the probe stays direct");
+    }
+    for (index, proxy) in setup.proxies.iter().enumerate() {
+        match egress(proxy).await {
+            Ok(country) => lg(&format!("Proxy {} leaves from {}", index + 1, country)),
+            Err(err) => ly(&format!("Proxy {} failed: {}", index + 1, err)),
         }
     }
 
     gap();
-    lg("The server answered every probe");
+    lg("The endpoint answered every probe");
     Ok(())
-}
-
-fn read_proxy_lines(root: &Path) -> Vec<AppResult<Proxy>> {
-    let path = root.join(crate::support::consts::app::PROXY_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => return Vec::new(),
-    };
-    text.lines()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(Proxy::parse)
-        .collect()
 }
 
 async fn egress(proxy: &Proxy) -> AppResult<String> {
