@@ -1,35 +1,49 @@
 use std::path::Path;
 
-use crate::cli::{enroll, probe, selftest};
-use crate::job::r#loop;
-use crate::support::error::{AppError, AppResult};
-use crate::support::log::format::ly;
-
-const USAGE: &str = "\
-Usage: tokenharbor-bot <mode>
-
-  run         open one cycle, sign up when data.txt holds no key
-  enroll <n>  sign up n accounts and keep every one of them
-  probe       check the site, the solver and every proxy
-  selftest    run the offline checks
-";
+use crate::support::cfg::loader;
+use crate::support::error::AppResult;
+use crate::support::log::format::{lg, ly};
 
 pub async fn execute(root: &Path) -> AppResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = args
-        .first()
-        .map(|row| row.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let command = match args.first() {
+        Some(value) => value.as_str(),
+        None => {
+            ly("The bot needs a command before it starts");
+            ly("Use create enroll run probe or check instead");
+            return Ok(());
+        }
+    };
 
-    match mode.as_str() {
-        "" | "run" => r#loop::run(root, 1).await,
-        "enroll" => enroll::execute(root, args.get(1)).await,
-        "probe" => probe::execute(root).await,
-        "selftest" => selftest::execute(),
+    match command {
+        "create" | "enroll" => {
+            let count = crate::cli::create::target_from(args.get(1))?;
+            let setup = loader::load(root)?;
+            crate::cli::create::run(&setup, count).await
+        }
+        "run" => {
+            let setup = loader::load(root)?;
+            crate::job::run_loop::run(&setup).await
+        }
+        "probe" => {
+            let setup = loader::load(root)?;
+            crate::cli::probe::run(&setup).await
+        }
+        "selftest" => crate::cli::selftest::run(root),
+        "check" => {
+            let setup = loader::load(root)?;
+            ly(&format!(
+                "The setup holds {} keys and {} proxies",
+                setup.keys.len(),
+                setup.proxies.len()
+            ));
+            lg("The configuration and every input file were read");
+            Ok(())
+        }
         other => {
-            ly(&format!("Unknown mode {}", other));
-            ly(USAGE.trim_end());
-            Err(AppError::config(format!("{} is not a known mode", other)))
+            ly(&format!("The command {} is not known here", other));
+            ly("Use create enroll run probe or check instead");
+            Ok(())
         }
     }
 }
