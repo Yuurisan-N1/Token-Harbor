@@ -1,14 +1,21 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::net::egress::Proxy;
-use crate::step::signup::{fresh_email, fresh_identity, uuid};
+use crate::support::consts::app::{APIKEY_FILE, SESSION_FILE};
 use crate::support::error::{AppError, AppResult};
 use crate::support::log::format::{clean_text, clock, gap, lg, ly, mask_email, mask_key, num};
+use crate::task::signup::{fresh_email, fresh_identity, uuid};
 use crate::wire::form::Form;
 use crate::wire::shape::{chat_text, model_ids, plaintext_key, rsc_refusal, verify_token};
 
-pub fn execute() -> AppResult<()> {
+pub fn run(root: &Path) -> AppResult<()> {
     ly("The self test runs without touching the network");
+    let _ = root;
+    check(
+        APIKEY_FILE.ends_with(".txt") && SESSION_FILE.ends_with(".json"),
+        "The key and the account files carry their own suffix",
+    )?;
     check(uuid().len() == 36, "A fingerprint is 36 characters")?;
     check(
         uuid().split('-').count() == 5,
