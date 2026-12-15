@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::net::egress::Proxy;
 use crate::support::cfg::schema::Config;
-use crate::support::consts::app::{CONFIG_FILE, DATA_FILE, PROXY_FILE};
+use crate::support::consts::app::{APIKEY_FILE, CONFIG_FILE, PROXY_FILE, SESSION_FILE};
 use crate::support::error::{AppError, AppResult};
 
 pub struct Setup {
@@ -19,11 +19,19 @@ impl Setup {
         }
         self.proxies.get(index % self.proxies.len())
     }
+
+    pub fn apikey_path(&self) -> PathBuf {
+        self.root.join(APIKEY_FILE)
+    }
+
+    pub fn session_path(&self) -> PathBuf {
+        self.root.join(SESSION_FILE)
+    }
 }
 
 pub fn load(root: &Path) -> AppResult<Setup> {
     let config = Config::load(&root.join(CONFIG_FILE))?;
-    let keys = read_keys(&root.join(DATA_FILE))?;
+    let keys = read_keys(&root.join(APIKEY_FILE))?;
     let proxies = read_proxies(&root.join(PROXY_FILE))?;
 
     Ok(Setup {
@@ -41,7 +49,7 @@ pub fn read_keys(path: &Path) -> AppResult<Vec<String>> {
         Err(err) => {
             return Err(AppError::config(format!(
                 "{} could not be read: {}",
-                DATA_FILE, err
+                APIKEY_FILE, err
             )))
         }
     };
@@ -96,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_data_file_is_an_empty_list() {
+    fn a_missing_key_file_is_an_empty_list() {
         let dir = scratch("missing");
         let keys = read_keys(&dir.join("nothing.txt")).unwrap();
         assert!(keys.is_empty());
@@ -106,7 +114,7 @@ mod tests {
     #[test]
     fn comments_and_blanks_are_skipped_and_repeats_dropped() {
         let dir = scratch("keys");
-        let path = dir.join("data.txt");
+        let path = dir.join("apikey.txt");
         std::fs::write(
             &path,
             "# one key per line\nthk_live_a\n\nthk_live_b\nthk_live_a\n",
